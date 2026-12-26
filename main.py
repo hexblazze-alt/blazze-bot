@@ -216,12 +216,26 @@ async def ask_gemini(chat_id: int, user_parts: list[dict], allow_skip: bool) -> 
         return None
 
 
+last_chat_activity: dict[int, float] = {}
+
+
 async def flush_chat_buffer(chat_id: int, is_group: bool, business_conn_id: str | None):
-    await asyncio.sleep(2.5)
+    now = asyncio.get_running_loop().time()
+    prev = last_chat_activity.get(chat_id, 0.0)
+    is_hot_dialog = (now - prev) < 180  # активный диалог за последние 3 минуты
+
+    if is_hot_dialog and random.random() < 0.75:
+        delay = random.uniform(4.0, 16.0)
+    else:
+        delay = random.uniform(25.0, 95.0)
+
+    await asyncio.sleep(delay)
+
     items = pending_buffers.pop(chat_id, [])
     pending_tasks.pop(chat_id, None)
     if not items:
         return
+    last_chat_activity[chat_id] = asyncio.get_running_loop().time()
 
     combined_parts: list[dict] = []
     last_msg_id = items[-1]["message_id"]
