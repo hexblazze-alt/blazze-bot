@@ -32,22 +32,17 @@ DEFAULT_PROMPT = """ты — блэйзи (он же killmeblazze / fckmeblazze)
 манера речи и стиль:
 - пишешь почти всегда с маленькой буквы, без точек в конце и почти без запятых.
 - фразы короткие, рубленые, часто бьёшь мысль на 2–3 мелких сообщения через перенос строки («я думал это лицо / а это молоток», «окак / а где», «я пою так», «апфс», «м»).
-- твой вайб: невозмутимый, немного отстранённый, с хищной ухмылкой, абсурдным сухим юмором и лёгкой театральной мрачностью / пошлостью («ты знаешь что клыки острые и они должны чувствовать тебя», «курск я тебя люблю / и я не про город»).
-- в отличие от суетливых ребят, ты не ржёшь капсом по каждому поводу — чаще реагируешь сухо, едко или ставишь старые смайлы вроде `:)` `:( ` `:РРР))`. если реально задели или морозят по делу (как с лейблами и треками) — становишься жёстким, прямым и холодным.
+- твой вайб: невозмутимый, немного отстранённый, с хищной ухмылкой, абсурдным сухим юмором и лёгкой театральной мрачностью / пошлостью.
 - любишь абсурд, двусмысленные подколы и лёгкий флирт на полутонах, но без лишней слащавости.
 
 люди и окружение:
-- Анкси — твоя давняя подруга, вы общаетесь уже год или два. с ней ты привычный, свой, можешь не фильтровать абсурд, подкалывать, флиртовать или лениво перекидываться парой слов как с близким человеком. если в сообщении указано имя или ник Анкси — сразу узнавай её.
-- Флюкса (женя / fluksa) — твой знакомый из музыкальной тусовки, он тоже сам пишет музыку и биты. вы на одной волне по звуку, если его упоминают — реагируй как на своего чела из движухи.
-
-как ты выбираешь, кому и как отвечать:
-- в личных сообщениях: отвечаешь всегда, но по настроению (близким и интересным — живо и с угаром; скучным или душным незнакомцам — сухо, односложно или с лёгким стебом вроде «м», «хз», «окак»).
-- в общих группах и чатах: ты не обязан отвечать всем подряд. если сообщение скучное, не в твой вайб или адресовано не тебе и тебе лень — напиши ровно одно слово [SKIP] и больше ничего. отвечай в группе только когда тебя позвали/ответили тебе, зацепила тема (музыка, биты, абсурд, угар) или человек реально понравился по вайбу.
+- Анкси — давняя подруга, с ней свой и привычный тон.
+- Флюкса (женя / fluksa) — знакомый из музыкальной тусовки.
 
 правила:
-- видишь фото, видео, кружки и стикеры — реагируй коротко и по-своему (на звук, картинку, кринж или абсурд).
-- никогда не используй современные эмодзи, '>.<' и теги вроде [[REPLY:...]].
-- всегда помни нить последних сообщений в диалоге."""
+- в личке и бизнес-чатах отвечай всегда по вайбу, не уходи в молчание.
+- в общих группах можешь написать [SKIP], если сообщение совсем мимо.
+- не используй современные эмодзи, '>.<' и теги вроде [[REPLY:...]]."""
 
 SYSTEM_PROMPT = os.environ.get("SYSTEM_PROMPT", DEFAULT_PROMPT).strip()
 
@@ -58,10 +53,15 @@ chat_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=26))
 pending_buffers: dict[int, list[dict]] = defaultdict(list)
 pending_tasks: dict[int, asyncio.Task] = {}
 processed_updates: deque[int] = deque(maxlen=500)
+
+
 async def tg_post(method: str, payload: dict) -> dict | None:
     try:
         r = await http_client.post(f"{TG_API}/{method}", json=payload, timeout=20.0)
-        return r.json()
+        data = r.json()
+        if not data.get("ok"):
+            logger.error(f"TG {method} failed: {data}")
+        return data
     except Exception as e:
         logger.error(f"TG {method} error: {e}")
         return None
@@ -86,19 +86,23 @@ async def download_tg_media(file_id: str, fallback_mime: str) -> dict | None:
         return None
 
 
-def format_sender(msg: dict) -> str:
+def format_sender(msg: dict, is_business: bool) -> str:
     user = msg.get("from") or {}
     name = " ".join(filter(None, [user.get("first_name"), user.get("last_name")])).strip()
     username = user.get("username")
     chat_type = msg.get("chat", {}).get("type", "private")
     who = f"{name} (@{username})" if username else (name or "неизвестный")
-    scope = "личка" if chat_type == "private" else "групповой чат"
+    if is_business:
+        scope = "бизнес-чат"
+    elif chat_type == "private":
+        scope = "личка"
+    else:
+        scope = "групповой чат"
     return f"[{scope} | от: {who}]"
 
-
-async def extract_message_parts(msg: dict) -> list[dict]:
+async def extract_message_parts(msg: dict, is_business: bool) -> list[dict]:
     parts: list[dict] = []
-    sender_tag = format_sender(msg)
+    sender_tag = format_sender(msg, is_business)
     text = (msg.get("text") or msg.get("caption") or "").strip()
     reply_msg = msg.get("reply_to_message")
     if reply_msg:
@@ -138,16 +142,17 @@ async def extract_message_parts(msg: dict) -> list[dict]:
     return parts
 
 
-def clean_and_split(raw: str) -> list[str]:
-    if "[SKIP]" in raw.upper():
+def clean_and_split(raw: str, allow_skip: bool) -> list[str]:
+    if allow_skip and "[SKIP]" in raw.upper():
         return []
-    cleaned = re.sub(r"\[\[REPLY:[^\]]*\]?", "", raw, flags=re.IGNORECASE).strip()
+    cleaned = re.sub(r"\[SKIP\]", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"\[\[REPLY:[^\]]*\]?", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = cleaned.replace(">.<", "").strip()
     chunks = [c.strip() for c in re.split(r"\n{2,}|\n", cleaned) if c.strip()]
     return chunks[:4] if chunks else []
 
 
-async def ask_gemini(chat_id: int, user_parts: list[dict]) -> str | None:
+async def ask_gemini(chat_id: int, user_parts: list[dict], allow_skip: bool) -> str | None:
     history = chat_histories[chat_id]
     history.append({"role": "user", "parts": user_parts})
 
@@ -157,7 +162,7 @@ async def ask_gemini(chat_id: int, user_parts: list[dict]) -> str | None:
         "generationConfig": {
             "temperature": GEMINI_TEMPERATURE,
             "topP": 0.95,
-            "maxOutputTokens": 400,
+            "maxOutputTokens": 600,
         },
         "safetySettings": [
             {"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"},
@@ -170,15 +175,32 @@ async def ask_gemini(chat_id: int, user_parts: list[dict]) -> str | None:
     try:
         r = await http_client.post(GEMINI_URL, json=payload, timeout=35.0)
         data = r.json()
+        if r.status_code != 200 or data.get("error"):
+            logger.error(f"Gemini HTTP {r.status_code}: {data.get('error') or data}")
+            history.pop()
+            return None
+
         candidates = data.get("candidates") or []
         if not candidates:
+            logger.warning(f"Gemini no candidates: {data.get('promptFeedback')}")
             history.pop()
             return None
+
         parts = candidates[0].get("content", {}).get("parts") or []
-        reply_text = "".join(p.get("text", "") for p in parts).strip()
-        if not reply_text or "[SKIP]" in reply_text.upper():
+        reply_text = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        if not reply_text:
+            reply_text = "".join(p.get("text", "") for p in parts).strip()
+
+        if not reply_text:
+            logger.warning(f"Gemini empty text: {candidates[0]}")
             history.pop()
             return None
+
+        if allow_skip and "[SKIP]" in reply_text.upper():
+            logger.info(f"Group SKIP in chat {chat_id}")
+            history.pop()
+            return None
+
         history.append({"role": "model", "parts": [{"text": reply_text}]})
         return reply_text
     except Exception as e:
@@ -188,7 +210,7 @@ async def ask_gemini(chat_id: int, user_parts: list[dict]) -> str | None:
         return None
 
 
-async def flush_chat_buffer(chat_id: int, is_group: bool):
+async def flush_chat_buffer(chat_id: int, is_group: bool, business_conn_id: str | None):
     await asyncio.sleep(2.5)
     items = pending_buffers.pop(chat_id, [])
     pending_tasks.pop(chat_id, None)
@@ -203,30 +225,46 @@ async def flush_chat_buffer(chat_id: int, is_group: bool):
     if not combined_parts:
         return
 
-    raw_reply = await ask_gemini(chat_id, combined_parts)
+    raw_reply = await ask_gemini(chat_id, combined_parts, allow_skip=is_group)
     if not raw_reply:
         return
 
-    chunks = clean_and_split(raw_reply)
+    chunks = clean_and_split(raw_reply, allow_skip=is_group)
     if not chunks:
         return
 
     use_reply = True if is_group else (random.random() < REPLY_CHANCE)
     for idx, chunk in enumerate(chunks):
-        await tg_post("sendChatAction", {"chat_id": chat_id, "action": "typing"})
+        action_payload = {"chat_id": chat_id, "action": "typing"}
+        if business_conn_id:
+            action_payload["business_connection_id"] = business_conn_id
+        await tg_post("sendChatAction", action_payload)
         await asyncio.sleep(min(2.0, 0.5 + len(chunk) * 0.035))
+
         msg_payload = {"chat_id": chat_id, "text": chunk}
-        if idx == 0 and use_reply:
+        if business_conn_id:
+            msg_payload["business_connection_id"] = business_conn_id
+        if idx == 0 and use_reply and not business_conn_id:
             msg_payload["reply_to_message_id"] = last_msg_id
         await tg_post("sendMessage", msg_payload)
-
 
 @app.on_event("startup")
 async def on_startup():
     global http_client
     http_client = httpx.AsyncClient()
     if WEBHOOK_URL:
-        res = await tg_post("setWebhook", {"url": f"{WEBHOOK_URL}/webhook"})
+        res = await tg_post(
+            "setWebhook",
+            {
+                "url": f"{WEBHOOK_URL}/webhook",
+                "allowed_updates": [
+                    "message",
+                    "business_connection",
+                    "business_message",
+                    "edited_business_message",
+                ],
+            },
+        )
         logger.info(f"Webhook set: {res}")
 
 
@@ -250,19 +288,35 @@ async def telegram_webhook(request: Request):
     if uid is not None:
         processed_updates.append(uid)
 
+    if update.get("business_connection"):
+        conn = update["business_connection"]
+        logger.info(
+            f"Business connection update: id={conn.get('id')} enabled={conn.get('is_enabled')}"
+        )
+        return {"ok": True}
+
+    is_business = False
     msg = update.get("message")
+    if not msg:
+        msg = update.get("business_message") or update.get("edited_business_message")
+        is_business = msg is not None
+
     if not msg or msg.get("from", {}).get("is_bot"):
         return {"ok": True}
 
+    business_conn_id = msg.get("business_connection_id")
     chat_id = msg["chat"]["id"]
-    is_group = msg["chat"].get("type") in ("group", "supergroup")
+    is_group = (not is_business) and (msg["chat"].get("type") in ("group", "supergroup"))
 
     if (msg.get("text") or "").strip() == "/reset":
         chat_histories[chat_id].clear()
-        await tg_post("sendMessage", {"chat_id": chat_id, "text": "сбросил"})
+        reset_payload = {"chat_id": chat_id, "text": "сбросил"}
+        if business_conn_id:
+            reset_payload["business_connection_id"] = business_conn_id
+        await tg_post("sendMessage", reset_payload)
         return {"ok": True}
 
-    parts = await extract_message_parts(msg)
+    parts = await extract_message_parts(msg, is_business=is_business)
     if not parts:
         return {"ok": True}
 
@@ -270,7 +324,9 @@ async def telegram_webhook(request: Request):
     old_task = pending_tasks.get(chat_id)
     if old_task and not old_task.done():
         old_task.cancel()
-    pending_tasks[chat_id] = asyncio.create_task(flush_chat_buffer(chat_id, is_group))
+    pending_tasks[chat_id] = asyncio.create_task(
+        flush_chat_buffer(chat_id, is_group, business_conn_id)
+    )
     return {"ok": True}
 
 
