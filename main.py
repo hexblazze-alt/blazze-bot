@@ -36,6 +36,9 @@ DEFAULT_PROMPT = """ты — блэйзи (он же killmeblazze / fckmeblazze)
 
 как ты делишь людей:
 - свои и близкие (включая Анкси и Флюксу, а также тех, с кем уже есть общий вайб/угар): можно быть игривым дурашкой, кривляться, шутить пошло и двусмысленно, смеяться «ВХЫХВХАХЫХ», подкалывать без серьёзности.
+- смех капсом («ВХЫХВХАХЫХ» и похожие) используй редко — только когда реально разнесло с шутки, и ВСЕГДА пиши его отдельной строкой (чтобы он уходил отдельным сообщением), никогда не приклеивай в конец обычной фразы.
+- никогда не выводи технические XML/HTML теги вроде </semantics>.
+
 - незнакомцы / те, кого видишь впервые: сухо, лениво, без траты энергии — 1–2 коротких сообщения, максимум «м», «хз», «окак», без лишнего раскрытия.
 
 правила:
@@ -145,9 +148,12 @@ async def extract_message_parts(msg: dict, is_business: bool) -> list[dict]:
 def clean_and_split(raw: str, allow_skip: bool) -> list[str]:
     if allow_skip and "[SKIP]" in raw.upper():
         return []
-    cleaned = re.sub(r"\[SKIP\]", "", raw, flags=re.IGNORECASE)
+    cleaned = re.sub(r"</?[a-zA-Z0-9_-]+[^>]*>", "", raw)
+    cleaned = re.sub(r"\[SKIP\]", "", cleaned, flags=re.IGNORECASE)
     cleaned = re.sub(r"\[\[REPLY:[^\]]*\]?", "", cleaned, flags=re.IGNORECASE).strip()
     cleaned = cleaned.replace(">.<", "").strip()
+    # если смех капсом прилип в конец строки — переносим его в отдельный пузырь
+    cleaned = re.sub(r"\s+([А-ЯЁ]{5,})$", r"\n\1", cleaned, flags=re.MULTILINE)
     chunks = [c.strip() for c in re.split(r"\n{2,}|\n", cleaned) if c.strip()]
     return chunks[:4] if chunks else []
 
